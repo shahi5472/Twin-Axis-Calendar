@@ -78,114 +78,107 @@ class TwinCalendarMain<T> extends StatefulWidget {
 class _TwinCalendarMainState<T> extends State<TwinCalendarMain<T>> with AutomaticKeepAliveClientMixin {
   // ### CONTROLLERS ###
   final ItemScrollController _horizontalScrollController = ItemScrollController();
-  final ItemPositionsListener _horizontalItemPositionsListener = ItemPositionsListener.create();
   final ItemScrollController _verticalScrollController = ItemScrollController();
   final ItemPositionsListener _verticalItemPositionsListener = ItemPositionsListener.create();
 
   // ### STATE ###
-  late DateTime _selectedDate;
-  final List<DateTime> _dateList = [];
-  final Map<DateTime, int> _dateToIndexMap = {};
+  // Selection lives in a notifier so a change only rebuilds the visible
+  // horizontal items, not both lists (and every event widget).
+  late final ValueNotifier<DateTime> _selectedDate;
+  late final List<DateTime> _dateList;
+  late final DateTime _startDate;
+  late final int _initialDateIndex;
 
   bool _isProgrammaticScroll = false;
-  late int _initialDateIndex;
+  int _scrollGeneration = 0;
 
   @override
   void initState() {
     super.initState();
     _initializeDates();
     _verticalItemPositionsListener.itemPositions.addListener(_onVerticalScroll);
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) {
-        _jumpToDate(_initialDateIndex, isInitial: true);
-      }
-    });
   }
 
   @override
   void didUpdateWidget(covariant TwinCalendarMain<T> oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.selectedDate != oldWidget.selectedDate && widget.selectedDate != null) {
-      final dateOnly = DateTime(widget.selectedDate!.year, widget.selectedDate!.month, widget.selectedDate!.day);
-      if (dateOnly == _selectedDate) return;
+    final selectedDate = widget.selectedDate;
+    if (selectedDate == null || selectedDate == oldWidget.selectedDate) return;
 
-      final index = _dateToIndexMap[dateOnly];
-      if (index != null) {
-        setState(() {
-          _selectedDate = dateOnly;
-        });
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (mounted) {
-            _jumpToDate(index);
-          }
-        });
-      }
-    }
+    final dateOnly = _dateOnly(selectedDate);
+    if (dateOnly == _selectedDate.value) return;
+
+    final index = _indexOf(dateOnly);
+    if (index == null) return;
+
+    _selectedDate.value = dateOnly;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _scrollToIndex(index);
+    });
   }
 
+  static DateTime _dateOnly(DateTime date) => DateTime(date.year, date.month, date.day);
+
   void _initializeDates() {
-    final DateTime initialDate = widget.selectedDate ?? DateTime.now();
-    final DateTime startDate = initialDate.subtract(Duration(days: widget.daysInPast));
-    final DateTime endDate = initialDate.add(Duration(days: widget.daysInFuture));
+    final initialDate = _dateOnly(widget.selectedDate ?? DateTime.now());
+    // Calendar-day arithmetic (day +/- n) is normalised by DateTime and is
+    // DST-safe, unlike adding 24h Durations to a local time.
+    _startDate = DateTime(initialDate.year, initialDate.month, initialDate.day - widget.daysInPast);
+    _dateList = List.generate(
+      widget.daysInPast + widget.daysInFuture + 1,
+      (i) => DateTime(_startDate.year, _startDate.month, _startDate.day + i),
+      growable: false,
+    );
+    _initialDateIndex = widget.daysInPast;
+    _selectedDate = ValueNotifier(initialDate);
+  }
 
-    DateTime currentDate = startDate;
-    int index = 0;
-
-    while (!currentDate.isAfter(endDate)) {
-      final dateOnly = DateTime(currentDate.year, currentDate.month, currentDate.day);
-      _dateList.add(dateOnly);
-      _dateToIndexMap[dateOnly] = index;
-      if (dateOnly.isAtSameMomentAs(DateTime(initialDate.year, initialDate.month, initialDate.day))) {
-        _initialDateIndex = index;
-        _selectedDate = dateOnly;
-      }
-      currentDate = currentDate.add(const Duration(days: 1));
-      index++;
-    }
+  /// O(1) date -> index lookup. UTC avoids DST-shortened/lengthened days.
+  int? _indexOf(DateTime dateOnly) {
+    final start = DateTime.utc(_startDate.year, _startDate.month, _startDate.day);
+    final index = DateTime.utc(dateOnly.year, dateOnly.month, dateOnly.day).difference(start).inDays;
+    return index >= 0 && index < _dateList.length ? index : null;
   }
 
   @override
   void dispose() {
     _verticalItemPositionsListener.itemPositions.removeListener(_onVerticalScroll);
+    _selectedDate.dispose();
     super.dispose();
   }
 
-  Future<void> _jumpToDate(int index, {bool isInitial = false}) async {
-    if (isInitial) {
-      await Future.delayed(const Duration(milliseconds: 100));
-    }
+  Future<void> _scrollToIndex(int index) async {
+    if (!_horizontalScrollController.isAttached || !_verticalScrollController.isAttached) return;
 
-    if (!mounted) return;
-
+    // Each call takes a new generation so an earlier, interrupted animation
+    // cannot re-enable vertical scroll tracking while a newer one is running.
+    final generation = ++_scrollGeneration;
     _isProgrammaticScroll = true;
-    final duration = isInitial ? const Duration(milliseconds: 100) : widget.scrollDuration;
-    final curve = isInitial ? Curves.linear : widget.scrollCurve;
-
-    _horizontalScrollController.scrollTo(
-      index: index,
-      duration: duration,
-      curve: curve,
-      alignment: widget.horizontalScrollAlignment,
-    );
-    _verticalScrollController.scrollTo(
-      index: index,
-      duration: duration,
-      curve: curve,
-    );
-
-    Future.delayed(duration + const Duration(milliseconds: 100), () {
-      if (mounted) {
+    try {
+      await Future.wait([
+        _horizontalScrollController.scrollTo(
+          index: index,
+          duration: widget.scrollDuration,
+          curve: widget.scrollCurve,
+          alignment: widget.horizontalScrollAlignment,
+        ),
+        _verticalScrollController.scrollTo(
+          index: index,
+          duration: widget.scrollDuration,
+          curve: widget.scrollCurve,
+        ),
+      ]);
+    } finally {
+      if (mounted && generation == _scrollGeneration) {
         _isProgrammaticScroll = false;
       }
-    });
+    }
   }
 
   void _onDateTapped(int index) {
-    if (_dateList[index] == _selectedDate) return;
-    setState(() {
-      _selectedDate = _dateList[index];
-    });
-    _jumpToDate(index);
+    if (_dateList[index] == _selectedDate.value) return;
+    _selectedDate.value = _dateList[index];
+    _scrollToIndex(index);
   }
 
   void _onVerticalScroll() {
@@ -194,15 +187,26 @@ class _TwinCalendarMainState<T> extends State<TwinCalendarMain<T>> with Automati
     final positions = _verticalItemPositionsListener.itemPositions.value;
     if (positions.isEmpty) return;
 
-    final topItem = positions.where((position) => position.itemLeadingEdge < 0.1).reduce((max, position) => position.itemLeadingEdge > max.itemLeadingEdge ? position : max);
+    // The top item is the last one whose leading edge is near/above the top.
+    // Fall back to the first visible item if none qualifies.
+    ItemPosition? top;
+    ItemPosition? first;
+    for (final position in positions) {
+      if (position.itemLeadingEdge < 0.1 && (top == null || position.itemLeadingEdge > top.itemLeadingEdge)) {
+        top = position;
+      }
+      if (first == null || position.itemLeadingEdge < first.itemLeadingEdge) {
+        first = position;
+      }
+    }
+    final index = (top ?? first!).index;
 
-    final newDate = _dateList[topItem.index];
-    if (_selectedDate != newDate) {
-      setState(() {
-        _selectedDate = newDate;
-      });
+    final newDate = _dateList[index];
+    if (_selectedDate.value == newDate) return;
+    _selectedDate.value = newDate;
+    if (_horizontalScrollController.isAttached) {
       _horizontalScrollController.scrollTo(
-        index: topItem.index,
+        index: index,
         duration: const Duration(milliseconds: 500),
         curve: Curves.ease,
         alignment: widget.horizontalScrollAlignment,
@@ -219,14 +223,16 @@ class _TwinCalendarMainState<T> extends State<TwinCalendarMain<T>> with Automati
           calendarItemHeight: widget.calendarItemHeight,
           itemCount: _dateList.length,
           initialScrollIndex: _initialDateIndex,
+          initialAlignment: widget.horizontalScrollAlignment,
           itemScrollController: _horizontalScrollController,
-          itemPositionsListener: _horizontalItemPositionsListener,
           itemBuilder: (context, index) {
             final date = _dateList[index];
-            final isSelected = date.isAtSameMomentAs(_selectedDate);
-            return InkWell(
-              onTap: widget.disableOnCalendarTap ? null : () => _onDateTapped(index),
-              child: widget.horizontalCalendarItemBuilder.call(context, date, isSelected),
+            return ValueListenableBuilder<DateTime>(
+              valueListenable: _selectedDate,
+              builder: (context, selectedDate, _) => InkWell(
+                onTap: widget.disableOnCalendarTap ? null : () => _onDateTapped(index),
+                child: widget.horizontalCalendarItemBuilder(context, date, date == selectedDate),
+              ),
             );
           },
         ),
@@ -245,7 +251,7 @@ class _TwinCalendarMainState<T> extends State<TwinCalendarMain<T>> with Automati
                   ? widget.onEmptyBuilder?.call() ?? const Center(child: Text('No events'))
                   : Column(
                       mainAxisSize: MainAxisSize.min,
-                      children: events.map((event) => widget.onEventBuilder(date, event)).toList(),
+                      children: [for (final event in events) widget.onEventBuilder(date, event)],
                     ),
             );
           },
